@@ -1,0 +1,662 @@
+<!DOCTYPE html><html lang="zh-CN" data-theme="light"><head><meta charset="UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=edge"><meta name="viewport" content="width=device-width, initial-scale=1.0,viewport-fit=cover"><title>为什么我不把 Redis 当状态存储：NeoFlow 控制面与执行器分离的设计抉择 | 余一叶知秋尽</title><meta name="author" content="余一叶知秋尽"><meta name="copyright" content="余一叶知秋尽"><meta name="format-detection" content="telephone=no"><meta name="theme-color" content="#ffffff"><meta name="description" content="从 NeoTask 嵌入式任务池的天花板出发，讲清楚为什么一个可靠的分布式工作流需要独立的控制面——PostgreSQL 作为权威状态、Redis Streams 只做传输、Go DDD 严格分层、事务 Outbox 绑定状态与事件。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="为什么我不把 Redis 当状态存储：NeoFlow 控制面与执行器分离的设计抉择">
+<meta property="og:url" content="https://pengline.cn/2026/11/neoflow-architecture/">
+<meta property="og:site_name" content="余一叶知秋尽">
+<meta property="og:description" content="从 NeoTask 嵌入式任务池的天花板出发，讲清楚为什么一个可靠的分布式工作流需要独立的控制面——PostgreSQL 作为权威状态、Redis Streams 只做传输、Go DDD 严格分层、事务 Outbox 绑定状态与事件。">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:image" content="https://tool.pengline.cn/imgs/blog/essay/1704301678924170430167898.webp">
+<meta property="article:published_time" content="2026-11-27T16:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-07T23:30:17.169Z">
+<meta property="article:author" content="余一叶知秋尽">
+<meta property="article:tag" content="DAG编排">
+<meta property="article:tag" content="DDD">
+<meta property="article:tag" content="FencingToken">
+<meta property="article:tag" content="NeoFlow">
+<meta property="article:tag" content="Outbox">
+<meta property="article:tag" content="Redis Streams">
+<meta property="article:tag" content="分布式系统">
+<meta property="article:tag" content="工作流引擎">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:image" content="https://tool.pengline.cn/imgs/blog/essay/1704301678924170430167898.webp"><script type="application/ld+json">{
+  "@context": "https://schema.org",
+  "@type": "BlogPosting",
+  "headline": "为什么我不把 Redis 当状态存储：NeoFlow 控制面与执行器分离的设计抉择",
+  "url": "https://pengline.cn/2026/11/neoflow-architecture/",
+  "image": "https://tool.pengline.cn/imgs/blog/essay/1704301678924170430167898.webp",
+  "datePublished": "2026-11-27T16:00:00.000Z",
+  "dateModified": "2026-12-07T23:30:17.169Z",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "余一叶知秋尽",
+      "url": "https://pengline.cn"
+    }
+  ]
+}</script><link rel="shortcut icon" href="/img/logo.png"><link rel="canonical" href="https://pengline.cn/2026/11/neoflow-architecture/"><link rel="preconnect" href="//cdn.jsdelivr.net"><link rel="preconnect" href="//busuanzi.ibruce.info"><link rel="stylesheet" href="/css/index.css"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fortawesome/fontawesome-free/css/all.min.css"><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fancyapps/ui/dist/fancybox/fancybox.min.css" media="print" onload="this.media='all'"><script>
+    (() => {
+      
+    const saveToLocal = {
+      set: (key, value, ttl) => {
+        if (!ttl) return
+        const expiry = Date.now() + ttl * 86400000
+        localStorage.setItem(key, JSON.stringify({ value, expiry }))
+      },
+      get: key => {
+        const itemStr = localStorage.getItem(key)
+        if (!itemStr) return undefined
+        const { value, expiry } = JSON.parse(itemStr)
+        if (Date.now() > expiry) {
+          localStorage.removeItem(key)
+          return undefined
+        }
+        return value
+      }
+    }
+
+    window.btf = {
+      saveToLocal,
+      getScript: (url, attr = {}) => new Promise((resolve, reject) => {
+        const script = document.createElement('script')
+        script.src = url
+        script.async = true
+        Object.entries(attr).forEach(([key, val]) => script.setAttribute(key, val))
+        script.onload = script.onreadystatechange = () => {
+          if (!script.readyState || /loaded|complete/.test(script.readyState)) resolve()
+        }
+        script.onerror = reject
+        document.head.appendChild(script)
+      }),
+      getCSS: (url, id) => new Promise((resolve, reject) => {
+        const link = document.createElement('link')
+        link.rel = 'stylesheet'
+        link.href = url
+        if (id) link.id = id
+        link.onload = link.onreadystatechange = () => {
+          if (!link.readyState || /loaded|complete/.test(link.readyState)) resolve()
+        }
+        link.onerror = reject
+        document.head.appendChild(link)
+      }),
+      addGlobalFn: (key, fn, name = false, parent = window) => {
+        if (!false && key.startsWith('pjax')) return
+        const globalFn = parent.globalFn || {}
+        globalFn[key] = globalFn[key] || {}
+        globalFn[key][name || Object.keys(globalFn[key]).length] = fn
+        parent.globalFn = globalFn
+      }
+    }
+  
+      
+      const activateDarkMode = () => {
+        document.documentElement.setAttribute('data-theme', 'dark')
+        if (document.querySelector('meta[name="theme-color"]') !== null) {
+          document.querySelector('meta[name="theme-color"]').setAttribute('content', '#0d0d0d')
+        }
+      }
+      const activateLightMode = () => {
+        document.documentElement.setAttribute('data-theme', 'light')
+        if (document.querySelector('meta[name="theme-color"]') !== null) {
+          document.querySelector('meta[name="theme-color"]').setAttribute('content', '#ffffff')
+        }
+      }
+
+      btf.activateDarkMode = activateDarkMode
+      btf.activateLightMode = activateLightMode
+
+      const theme = saveToLocal.get('theme')
+    
+          const mediaQueryDark = window.matchMedia('(prefers-color-scheme: dark)')
+          const mediaQueryLight = window.matchMedia('(prefers-color-scheme: light)')
+
+          if (theme === undefined) {
+            if (mediaQueryLight.matches) activateLightMode()
+            else if (mediaQueryDark.matches) activateDarkMode()
+            else {
+              const hour = new Date().getHours()
+              const isNight = hour <= 19 || hour >= 7
+              isNight ? activateDarkMode() : activateLightMode()
+            }
+            mediaQueryDark.addEventListener('change', () => {
+              if (saveToLocal.get('theme') === undefined) {
+                e.matches ? activateDarkMode() : activateLightMode()
+              }
+            })
+          } else {
+            theme === 'light' ? activateLightMode() : activateDarkMode()
+          }
+        
+      
+      const asideStatus = saveToLocal.get('aside-status')
+      if (asideStatus !== undefined) {
+        document.documentElement.classList.toggle('hide-aside', asideStatus === 'hide')
+      }
+    
+      
+    const detectApple = () => {
+      if (/iPad|iPhone|iPod|Macintosh/.test(navigator.userAgent)) {
+        document.documentElement.classList.add('apple')
+      }
+    }
+    detectApple()
+  
+    })()
+  </script><script>const GLOBAL_CONFIG = {
+  root: '/',
+  algolia: undefined,
+  localSearch: {"path":"/search.xml","preload":true,"top_n_per_article":1,"unescape":false,"languages":{"hits_empty":"未找到符合您查询的内容：${query}","hits_stats":"共找到 ${hits} 篇文章"}},
+  translate: undefined,
+  highlight: {"plugin":"highlight.js","highlightCopy":true,"highlightLang":true,"highlightHeightLimit":false,"highlightFullpage":false,"highlightMacStyle":false},
+  copy: {
+    success: '复制成功',
+    error: '复制失败',
+    noSupport: '浏览器不支持'
+  },
+  relativeDate: {
+    homepage: true,
+    post: false
+  },
+  runtime: '',
+  dateSuffix: {
+    just: '刚刚',
+    min: '分钟前',
+    hour: '小时前',
+    day: '天前',
+    month: '个月前'
+  },
+  copyright: {"limitCount":30,"languages":{"author":"作者: 余一叶知秋尽","link":"链接: ","source":"来源: 余一叶知秋尽","info":"著作权归作者所有。商业转载请联系作者获得授权，非商业转载请注明出处。"}},
+  lightbox: 'fancybox',
+  Snackbar: undefined,
+  infinitegrid: {
+    js: 'https://cdn.jsdelivr.net/npm/@egjs/infinitegrid/dist/infinitegrid.min.js',
+    buttonText: '加载更多'
+  },
+  isPhotoFigcaption: false,
+  islazyloadPlugin: false,
+  isAnchor: false,
+  percent: {
+    toc: true,
+    rightside: false,
+  },
+  autoDarkmode: true
+}</script><script id="config-diff">var GLOBAL_CONFIG_SITE = {
+  title: '为什么我不把 Redis 当状态存储：NeoFlow 控制面与执行器分离的设计抉择',
+  isHighlightShrink: false,
+  isToc: true,
+  pageType: 'post'
+}</script><meta name="google-adsense-account" content="ca-pub-2048978820706528"><link rel="stylesheet" href="/css/font.css?v=20260929"><link rel="stylesheet" href="/css/custom.css?v=20260929"><link rel="dns-prefetch" href="https://pagead2.googlesyndication.com"><link rel="dns-prefetch" href="https://googleads.g.doubleclick.net"><link rel="preconnect" href="https://pagead2.googlesyndication.com" crossorigin><link rel="preconnect" href="https://googleads.g.doubleclick.net" crossorigin><script data-cfasync="false" async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-2048978820706528" crossorigin="anonymous"></script><svg aria-hidden="true" style="position:absolute; overflow:hidden; width:0; height:0"><symbol id="icon-sun" viewbox="0 0 1024 1024"><path d="M960 512l-128 128v192h-192l-128 128-128-128H192v-192l-128-128 128-128V192h192l128-128 128 128h192v192z" fill="#FFD878" p-id="8420"/><path d="M736 512a224 224 0 1 0-448 0 224 224 0 1 0 448 0z" fill="#FFE4A9" p-id="8421"/><path d="M512 109.248L626.752 224H800v173.248L914.752 512 800 626.752V800h-173.248L512 914.752 397.248 800H224v-173.248L109.248 512 224 397.248V224h173.248L512 109.248M512 64l-128 128H192v192l-128 128 128 128v192h192l128 128 128-128h192v-192l128-128-128-128V192h-192l-128-128z" fill="#4D5152" p-id="8422"/><path d="M512 320c105.888 0 192 86.112 192 192s-86.112 192-192 192-192-86.112-192-192 86.112-192 192-192m0-32a224 224 0 1 0 0 448 224 224 0 0 0 0-448z" fill="#4D5152" p-id="8423"/></symbol><symbol id="icon-moon" viewbox="0 0 1024 1024"><path d="M611.370667 167.082667a445.013333 445.013333 0 0 1-38.4 161.834666 477.824 477.824 0 0 1-244.736 244.394667 445.141333 445.141333 0 0 1-161.109334 38.058667 85.077333 85.077333 0 0 0-65.066666 135.722666A462.08 462.08 0 1 0 747.093333 102.058667a85.077333 85.077333 0 0 0-135.722666 65.024z" fill="#FFB531" p-id="11345"/><path d="M329.728 274.133333l35.157333-35.157333a21.333333 21.333333 0 1 0-30.165333-30.165333l-35.157333 35.157333-35.114667-35.157333a21.333333 21.333333 0 0 0-30.165333 30.165333l35.114666 35.157333-35.114666 35.157334a21.333333 21.333333 0 1 0 30.165333 30.165333l35.114667-35.157333 35.157333 35.157333a21.333333 21.333333 0 1 0 30.165333-30.165333z" fill="#030835" p-id="11346"/></symbol></svg><!-- hexo injector head_end start -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.12.0/dist/katex.min.css">
+
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/hexo-math@4.0.0/dist/style.css">
+<!-- hexo injector head_end end --><meta name="generator" content="Hexo 8.1.2"><link rel="alternate" href="/atom.xml" title="余一叶知秋尽" type="application/atom+xml">
+</head><body><div id="web_bg" style="background: LightGray;"></div><div id="sidebar"><div id="menu-mask"></div><div id="sidebar-menus"><div class="avatar-img text-center"><img src="/img/logo.webp" onerror="this.onerror=null;this.src='/img/friend_404.gif'" alt="avatar" loading='lazy'></div><div class="site-data text-center"><a href="/archives/"><div class="headline">文章</div><div class="length-num">110</div></a><a href="/tags/"><div class="headline">标签</div><div class="length-num">739</div></a><a href="/categories/"><div class="headline">分类</div><div class="length-num">51</div></a></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><span class="site-page group"><i class="fa-fw fas fa-list-ul"></i><span> 归档</span><i class="fas fa-chevron-down"></i></span><ul class="menus_item_child"><li><a class="site-page child" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 时间轴</span></a></li><li><a class="site-page child" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类别</span></a></li><li><a class="site-page child" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签集</span></a></li></ul></div><div class="menus_item"><span class="site-page group"><i class="fa-fw fas fa-pencil-square"></i><span> 文学</span><i class="fas fa-chevron-down"></i></span><ul class="menus_item_child"><li><a class="site-page child" href="/literature/poems"><i class="fa-fw fas fa-align-center"></i><span> 三行诗集</span></a></li><li><a class="site-page child" href="/literature/classical"><i class="fa-fw fas fa-align-justify"></i><span> 诗词歌赋</span></a></li><li><a class="site-page child" href="/literature/modern"><i class="fa-fw fas fa-align-left"></i><span> 现代诗歌</span></a></li><li><a class="site-page child" href="/literature/journal"><i class="fa-fw fas fa-align-right"></i><span> 随心随笔</span></a></li><li><a class="site-page child" href="/literature/incomplete"><i class="fa-fw fas fa-columns"></i><span> 忘梦残句</span></a></li></ul></div><div class="menus_item"><span class="site-page group"><i class="fa-fw fas fa-commenting"></i><span> 交流</span><i class="fas fa-chevron-down"></i></span><ul class="menus_item_child"><li><a class="site-page child" href="/link/"><i class="fa-fw fas fa-link"></i><span> 友链</span></a></li><li><a class="site-page child" href="/messageboard/"><i class="fa-fw fas fa-paper-plane"></i><span> 留言板</span></a></li></ul></div><div class="menus_item"><span class="site-page group"><i class="fa-fw fas fa-heart"></i><span> 关于</span><i class="fas fa-chevron-down"></i></span><ul class="menus_item_child"><li><a class="site-page child" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于我们</span></a></li><li><a class="site-page child" href="/contact/"><i class="fa-fw fas fa-envelope"></i><span> 联系我们</span></a></li><li><a class="site-page child" href="/privacy-policy/"><i class="fa-fw fas fa-shield-alt"></i><span> 隐私政策</span></a></li></ul></div></div></div></div><div class="post" id="body-wrap"><header class="post-bg" id="page-header" style="background-image: url(https://tool.pengline.cn/imgs/blog/essay/1704301678924170430167898.webp);"><nav id="nav"><span id="blog-info"><a class="nav-site-title" href="/"><img class="site-icon" src="/img/logo.png" alt="Logo" loading='lazy'><span class="site-name">余一叶知秋尽</span></a><a class="nav-page-title" href="/"><span class="site-name">为什么我不把 Redis 当状态存储：NeoFlow 控制面与执行器分离的设计抉择</span><span class="site-name"><i class="fa-solid fa-circle-arrow-left"></i><span>  返回首页</span></span></a></span><div id="menus"><div id="search-button"><span class="site-page social-icon search"><i class="fas fa-search fa-fw"></i><span> 搜索</span></span></div><div class="menus_items"><div class="menus_item"><a class="site-page" href="/"><i class="fa-fw fas fa-home"></i><span> 首页</span></a></div><div class="menus_item"><span class="site-page group"><i class="fa-fw fas fa-list-ul"></i><span> 归档</span><i class="fas fa-chevron-down"></i></span><ul class="menus_item_child"><li><a class="site-page child" href="/archives/"><i class="fa-fw fas fa-archive"></i><span> 时间轴</span></a></li><li><a class="site-page child" href="/categories/"><i class="fa-fw fas fa-folder-open"></i><span> 分类别</span></a></li><li><a class="site-page child" href="/tags/"><i class="fa-fw fas fa-tags"></i><span> 标签集</span></a></li></ul></div><div class="menus_item"><span class="site-page group"><i class="fa-fw fas fa-pencil-square"></i><span> 文学</span><i class="fas fa-chevron-down"></i></span><ul class="menus_item_child"><li><a class="site-page child" href="/literature/poems"><i class="fa-fw fas fa-align-center"></i><span> 三行诗集</span></a></li><li><a class="site-page child" href="/literature/classical"><i class="fa-fw fas fa-align-justify"></i><span> 诗词歌赋</span></a></li><li><a class="site-page child" href="/literature/modern"><i class="fa-fw fas fa-align-left"></i><span> 现代诗歌</span></a></li><li><a class="site-page child" href="/literature/journal"><i class="fa-fw fas fa-align-right"></i><span> 随心随笔</span></a></li><li><a class="site-page child" href="/literature/incomplete"><i class="fa-fw fas fa-columns"></i><span> 忘梦残句</span></a></li></ul></div><div class="menus_item"><span class="site-page group"><i class="fa-fw fas fa-commenting"></i><span> 交流</span><i class="fas fa-chevron-down"></i></span><ul class="menus_item_child"><li><a class="site-page child" href="/link/"><i class="fa-fw fas fa-link"></i><span> 友链</span></a></li><li><a class="site-page child" href="/messageboard/"><i class="fa-fw fas fa-paper-plane"></i><span> 留言板</span></a></li></ul></div><div class="menus_item"><span class="site-page group"><i class="fa-fw fas fa-heart"></i><span> 关于</span><i class="fas fa-chevron-down"></i></span><ul class="menus_item_child"><li><a class="site-page child" href="/about/"><i class="fa-fw fas fa-heart"></i><span> 关于我们</span></a></li><li><a class="site-page child" href="/contact/"><i class="fa-fw fas fa-envelope"></i><span> 联系我们</span></a></li><li><a class="site-page child" href="/privacy-policy/"><i class="fa-fw fas fa-shield-alt"></i><span> 隐私政策</span></a></li></ul></div></div><div id="toggle-menu"><span class="site-page"><i class="fas fa-bars fa-fw"></i></span></div></div></nav><div id="post-info"><h1 class="post-title">为什么我不把 Redis 当状态存储：NeoFlow 控制面与执行器分离的设计抉择</h1><div id="post-meta"><div class="meta-firstline"><span class="post-meta-date"><i class="far fa-calendar-alt fa-fw post-meta-icon"></i><span class="post-meta-label">发表于</span><time class="post-meta-date-created" datetime="2026-11-27T16:00:00.000Z" title="发表于 2026-11-28 00:00:00">2026-11-28</time><span class="post-meta-separator">|</span><i class="fas fa-history fa-fw post-meta-icon"></i><span class="post-meta-label">更新于</span><time class="post-meta-date-updated" datetime="2026-12-07T23:30:17.169Z" title="更新于 2026-12-08 07:30:17">2026-12-08</time></span></div><span class="post-meta-categories"><span class="post-meta-separator">|</span><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/Go/">Go</a><i class="fas fa-angle-right post-meta-separator"></i><i class="fas fa-inbox fa-fw post-meta-icon"></i><a class="post-meta-categories" href="/categories/Go/NeoFlow/">NeoFlow</a></span><div class="meta-secondline"><span class="post-meta-separator">|</span><span class="post-meta-pv-cv" id data-flag-title><i class="far fa-eye fa-fw post-meta-icon"></i><span class="post-meta-label">浏览量:</span><span id="busuanzi_value_page_pv"><i class="fa-solid fa-spinner fa-spin"></i></span></span></div></div></div></header><main class="layout" id="content-inner"><div id="post"><article class="container post-content" id="article-container"><blockquote>
+<p><strong>版本基线</strong>：NeoFlow v0.3 进行中（迁移 0001-0015 已落地）<br>
+<strong>代码仓库</strong>：<a target="_blank" rel="noopener" href="https://github.com/neopen/neoflow">https://github.com/neopen/neoflow</a><br>
+<strong>文中标注</strong>：🔧 仓库原样源码路径；所有设计以 PostgreSQL 权威状态为前提，Redis 只承担传输</p>
+</blockquote>
+<hr>
+<h2 id="从-能跑任务-到-能控制流程-：NeoTask-的天花板在哪">从&quot;能跑任务&quot;到&quot;能控制流程&quot;：NeoTask 的天花板在哪</h2>
+<p>NeoFlow 不是凭空冒出来的。它的前置条件是 <strong>NeoTask</strong>——一个嵌入式 Python 任务池，核心卖点是把任务调度做成一个 Python 对象，省掉 Celery 的 Broker 和 Result Backend。</p>
+<p>NeoTask 1.0.5 能做什么：</p>
+<figure class="highlight python"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">pool = TaskPool(executor=my_executor, storage=RedisStorage(...))</span><br><span class="line">pool.submit(task_func, payload=&#123;<span class="string">&quot;doc&quot;</span>: <span class="string">&quot;xxx&quot;</span>&#125;, task_type=<span class="string">&quot;llm_summarize&quot;</span>)</span><br></pre></td></tr></table></figure>
+<p>✅ 嵌入式、零外部依赖（SQLite 形态）<br>
+✅ Redis 分布式任务分发与结果回收<br>
+✅ 断点续跑、进度上报、超时取消<br>
+✅ 幂等去重 + 分布式锁</p>
+<p>但 NeoTask <strong>不能</strong>做什么——这正是 NeoFlow 要补上的：</p>
+<p>❌ <strong>不知道 DAG</strong>。NeoTask 只管&quot;把这个任务执行一下&quot;，不问&quot;这个任务的输出是不是下一个任务的输入&quot;。多任务之间的依赖、扇出扇入、条件分支，全要业务层自己串。<br>
+❌ <strong>没有权威状态</strong>。任务的完成/失败状态在 Redis 里，进程重启或 Redis flush 之后，整条链路的执行痕迹直接消失。<br>
+❌ <strong>不能安全重试</strong>。Worker 崩溃后，NeoTask 会重新投递任务——但它没法区分&quot;第一次执行还没写入结果就挂了&quot;和&quot;第一次已经执行完、只是上报丢了&quot;。两种情况的处理方式完全不同。<br>
+❌ <strong>不做授权控制</strong>。谁来跑这个任务？跑的是谁的 Worker？凭什么它有权跑？这些问题 NeoTask 完全不回答。</p>
+<p>一个 AI 视频流水线要这样跑：剧本拆分 → 分镜生成 → 多片段并行剪辑 → 全局一致性校对 → 最终合成。这条链路里，<strong>扇出的 16 个剪辑 Worker 必须同时拿到授权</strong>，<strong>任何一个失败都要终止整条流水线</strong>，<strong>崩溃后恢复要从检查点继续</strong>——这些需求，NeoTask 一个都不直接支持。</p>
+<p>这就是 NeoFlow 要解决的问题：<strong>从&quot;执行任务&quot;进化到&quot;控制流程&quot;</strong>。</p>
+<h2 id="核心抉择：谁是权威">核心抉择：谁是权威</h2>
+<p>传统工作流引擎（Airflow、Azkaban）把任务执行和流程控制绑在同一个进程里。Temporal/Cadence 把状态放在数据库，但执行器也和状态层耦合。</p>
+<p>NeoFlow 做了一个更激进的拆分：</p>
+<pre><code class="highlight mermaid">graph TB
+    subgraph &quot;控制面（NeoFlow）&quot;
+        PG[(PostgreSQL&lt;br/&gt;权威状态)]
+        DAG[DAG 推进引擎]
+        SCHED[调度与授权]
+        OUTBOX[事务 Outbox]
+    end
+
+    subgraph &quot;执行面（NeoTask / Worker）&quot;
+        W1[Worker 实例 1]
+        W2[Worker 实例 2]
+        W3[Worker 实例 N]
+    end
+
+    RS[(Redis Streams&lt;br/&gt;仅传输)]
+
+    PG --&gt; DAG --&gt; SCHED --&gt; OUTBOX
+    OUTBOX --&gt;|Publish| RS
+    RS --&gt;|XREADGROUP| W1
+    RS --&gt;|XREADGROUP| W2
+    RS --&gt;|XREADGROUP| W3
+    W1 --&gt;|XADD result| RS
+    W2 --&gt;|XADD heartbeat| RS
+    RS --&gt;|消费事件| PG
+    
+    style PG fill:#e74c3c,color:#fff,stroke:#c0392b
+    style RS fill:#3498db,color:#fff,stroke:#2980b9</code></pre>
+<p>三条铁律：</p>
+<ol>
+<li class="lvl-3">
+<p><strong>PostgreSQL 是唯一权威状态</strong>。Workflow 运行状态、NodeExecution 进度、Assignment 授权、Lease 租约——<strong>所有执行控制决策都从 PostgreSQL 读出</strong>。</p>
+</li>
+<li class="lvl-3">
+<p><strong>Redis Streams 只做传输</strong>。投递任务、上报结果、心跳——Redis 是消息管道，不是状态存储。Redis flush 之后，从 PostgreSQL 重建状态即可恢复。</p>
+</li>
+<li class="lvl-3">
+<p><strong>控制面不执行任务</strong>。NeoFlow 不跑任何 Agent 代码、不加载任何 LLM、不调任何外部 API。它只管&quot;谁可以跑什么任务、跑完了怎么推进流程&quot;。</p>
+</li>
+</ol>
+<p>这条线不是拍脑袋画出来的。早期设计里，我确实想过&quot;把 Redis 当状态存储&quot;——用 Hash 存 WorkflowState、用 Stream 传任务，省掉 PostgreSQL 这层。但三个场景把我打回来了。</p>
+<h3 id="场景一：Worker-崩溃后，Redis-告诉你-两个结果都对">场景一：Worker 崩溃后，Redis 告诉你&quot;两个结果都对&quot;</h3>
+<p>假设 Worker A 和 Worker B 都注册了能跑 <code>llm_summarize</code>。控制面把同一个任务投给了 A，A 跑了一半崩溃。心跳过期，控制面重新投给 B。B 跑完了，结果写进 Redis Hash <code>task:result:{task_id}</code>。</p>
+<p>但问题是——A 崩溃前会不会已经把部分结果写进 Redis 了？如果 A 用的是 Pipeline 部分写入，Hash 里可能同时存在&quot;A 写了一半的字段&quot;和&quot;B 写完的字段&quot;。<strong>Redis 没有事务语义保护 Hash 的部分操作</strong>，你读到的就是一堆脏数据。</p>
+<p>PostgreSQL 怎么做？每次 Assignment 变更都带 revision，乐观锁冲突直接拒绝。结果写入要带 FencingToken，旧代际的写操作直接被 WHERE 子句过滤掉。<strong>只有事务能给&quot;同一时刻谁有权写&quot;一个确定答案</strong>。</p>
+<h3 id="场景二：控制面重启，Redis-里的队列还在跑">场景二：控制面重启，Redis 里的队列还在跑</h3>
+<p>控制面进程挂了 5 分钟，Redis Stream 里积压了 20 个任务。控制面重启后，直接把这些任务投给 Worker——但它不知道这 20 个任务里哪些对应的 WorkflowRun 已经 CANCELLED 了、哪些 NodeExecution 已经 SUCCEEDED 了。</p>
+<p>PostgreSQL 有完整的状态快照。重启后先读 PostgreSQL，把 RUNNING 的 WorkflowRun 和 READY 的 NodeExecution 筛出来，<strong>只投那些仍然应该投的任务</strong>。Redis Stream 里的积压消息要么被新的 Assignment 覆盖，要么被 Worker 收到后报 <code>task.rejected</code>。</p>
+<h3 id="场景三：Redis-flush-之后，整条链路怎么办">场景三：Redis flush 之后，整条链路怎么办</h3>
+<p><code>FLUSHALL</code> 是运维事故，但测试环境里经常发生。如果状态在 Redis，flush 之后整条 Workflow 的执行痕迹直接消失——不知道哪个节点跑过、哪个没跑、哪个还在等。</p>
+<p>PostgreSQL + Redis 传输的架构下，flush 之后：PostgreSQL 里的 WorkflowRun 状态完整保留，只是 Redis 里的传输消息没了。控制面的 Outbox 投递器还在跑，它会重新把 outbox 里待投递的 <code>execution.assign</code> 发出去，Worker 收到后带 FencingToken 上报结果。<strong>整条链路自动恢复</strong>。</p>
+<p>这三个场景告诉我一件事：<strong>状态层和传输层的语义完全不同</strong>。状态需要 ACID、需要事务、需要乐观锁；传输需要 at-least-once、需要重试、需要死信。把两者混在 Redis 里，就是用一套工具硬扛两类需求。</p>
+<h2 id="分层架构：domain-层不许-import-任何-SDK">分层架构：domain 层不许 import 任何 SDK</h2>
+<p>NeoFlow 用 Go 写，走的是 DDD 的 Ports &amp; Adapters 路线。依赖方向严格单向：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">api / infrastructure → application → domain</span><br></pre></td></tr></table></figure>
+<p>🔧 源码位置：<code>internal/</code> 目录结构</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br></pre></td><td class="code"><pre><span class="line">internal/</span><br><span class="line">├── domain/                     # 领域层：纯逻辑，零依赖</span><br><span class="line">│   ├── dag/                    # DAG 模型、校验与推进引擎</span><br><span class="line">│   ├── registry/               # Worker 实例聚合</span><br><span class="line">│   ├── statemachine/           # 泛型状态机 Machine[S]</span><br><span class="line">│   └── workflow/               # Workflow 聚合与状态</span><br><span class="line">├── application/                # 应用层：用例编排</span><br><span class="line">│   ├── ports/                  # 端口定义（Repository / Outbox / Transport）</span><br><span class="line">│   ├── registry/               # 注册与心跳用例</span><br><span class="line">│   └── workflow/               # Workflow 定义与运行用例</span><br><span class="line">├── infrastructure/             # 基础设施层：适配器</span><br><span class="line">│   ├── memory/                 # 内存适配器（仅测试）</span><br><span class="line">│   ├── postgres/               # PostgreSQL 仓储</span><br><span class="line">│   └── redisstream/            # Redis Streams 传输</span><br><span class="line">├── api/                        # 接入层：HTTP</span><br><span class="line">├── messaging/                  # Inbox 去重</span><br><span class="line">├── config/                     # 分层配置</span><br><span class="line">└── contracts/                  # Shared Contracts Schema 校验</span><br></pre></td></tr></table></figure>
+<p>规则很死：</p>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>允许依赖</th>
+<th>禁止依赖</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>domain</code></td>
+<td>标准库、<code>platform/</code> 纯工具</td>
+<td>数据库、Redis SDK、HTTP 框架、配置</td>
+</tr>
+<tr>
+<td><code>application</code></td>
+<td><code>domain</code>、<code>application/ports</code></td>
+<td>具体驱动实现</td>
+</tr>
+<tr>
+<td><code>infrastructure</code></td>
+<td><code>application/ports</code>、<code>domain</code></td>
+<td><code>api</code></td>
+</tr>
+</tbody>
+</table>
+<p>🔧 源码位置：<code>internal/domain/statemachine</code> 的泛型状态机</p>
+<p>这个分层直接解决了 NeoFlow 早期的一个坑——<strong>测试能不能脱离 PostgreSQL 和 Redis</strong>。domain 层的状态机和 DAG 推进引擎只靠纯函数就能跑测试，<code>infrastructure/memory</code> 提供了仓储的内存实现，集成测试可以先跑通业务逻辑再接真实数据库。</p>
+<figure class="highlight go"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// domain 层的状态机构造——标准库足够</span></span><br><span class="line"><span class="keyword">var</span> WorkflowMachine = statemachine.New(<span class="string">&quot;workflow&quot;</span>, []statemachine.Transition[Status]&#123;</span><br><span class="line">    &#123;From: DRAFT, To: READY&#125;,</span><br><span class="line">    &#123;From: READY, To: RUNNING&#125;,</span><br><span class="line">    &#123;From: RUNNING, To: PAUSING&#125;,</span><br><span class="line">    &#123;From: RUNNING, To: SUCCEEDED&#125;,</span><br><span class="line">    &#123;From: RUNNING, To: FAILED&#125;,</span><br><span class="line">    <span class="comment">// ...</span></span><br><span class="line">&#125;)</span><br></pre></td></tr></table></figure>
+<p>🔧 源码位置：<code>internal/application/ports/transport.go</code> 的 Transport 端口</p>
+<figure class="highlight go"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">type</span> Transport <span class="keyword">interface</span> &#123;</span><br><span class="line">    Publish(ctx context.Context, topic <span class="type">string</span>, envelope Envelope) <span class="type">error</span></span><br><span class="line">    Subscribe(ctx context.Context, subscription Subscription, handler Handler) <span class="type">error</span></span><br><span class="line">    Capabilities() Capabilities</span><br><span class="line">    Close(ctx context.Context) <span class="type">error</span></span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+<p>应用层只依赖 <code>Transport</code> 端口，不依赖任何 Redis SDK。现在只有 Redis Streams 一个适配器，但以后要接 Kafka 或 RPC 时，只需要在 <code>infrastructure/</code> 下新增适配器，应用层一行代码都不用改。</p>
+<h2 id="事务-Outbox：状态和事件必须同生共死">事务 Outbox：状态和事件必须同生共死</h2>
+<p>这是整个 NeoFlow 可靠性的基石，也是最容易被忽略的一环。</p>
+<p>问题场景：你更新了 WorkflowRun 的状态从 RUNNING 到 PAUSING，然后想告诉 Worker&quot;停止执行&quot;。如果&quot;更新状态&quot;和&quot;发消息&quot;是两步操作：</p>
+<figure class="highlight plaintext"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">UPDATE workflow_runs SET status = &#x27;PAUSING&#x27; WHERE id = ?;   -- 成功</span><br><span class="line">                                                                 </span><br><span class="line">PUBLISH control.stop TO worker                               -- 进程挂了，没发出去！</span><br></pre></td></tr></table></figure>
+<p>数据库里是 PAUSING，Worker 还在跑——<strong>状态和现实分叉了</strong>。</p>
+<p>NeoFlow 的解法是 <strong>Transaction Outbox</strong>：把&quot;更新状态&quot;和&quot;写事件&quot;放在同一个数据库事务里。</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">BEGIN</span>;</span><br><span class="line">  <span class="keyword">UPDATE</span> workflow_runs <span class="keyword">SET</span> status <span class="operator">=</span> <span class="string">&#x27;PAUSING&#x27;</span>, revision <span class="operator">=</span> revision <span class="operator">+</span> <span class="number">1</span></span><br><span class="line">    <span class="keyword">WHERE</span> id <span class="operator">=</span> $<span class="number">1</span> <span class="keyword">AND</span> revision <span class="operator">=</span> $<span class="number">2</span>;</span><br><span class="line">  <span class="keyword">INSERT INTO</span> outbox_messages (id, type, topic, payload, occurred_at)</span><br><span class="line">    <span class="keyword">VALUES</span> (gen_random_uuid(), <span class="string">&#x27;execution.control&#x27;</span>, <span class="string">&#x27;out:execution.control.worker-w1&#x27;</span>,</span><br><span class="line">            <span class="string">&#x27;&#123;&quot;run_id&quot;:&quot;...&quot;,&quot;assignment_id&quot;:&quot;...&quot;,&quot;fencing_token&quot;:42,&quot;action&quot;:&quot;CANCEL&quot;&#125;&#x27;</span>, NOW());</span><br><span class="line"><span class="keyword">COMMIT</span>;</span><br></pre></td></tr></table></figure>
+<p>事务提交后，Outbox 投递器才会来读。投递器的逻辑很简单：</p>
+<p>🔧 源码位置：<code>internal/infrastructure/postgres/outbox.go</code>（伪代码）</p>
+<figure class="highlight go"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// 投递器每秒轮询一次</span></span><br><span class="line"><span class="function"><span class="keyword">func</span> <span class="params">(d *Dispatcher)</span></span> dispatch(ctx context.Context) <span class="type">error</span> &#123;</span><br><span class="line">    <span class="comment">// SELECT ... FOR UPDATE SKIP LOCKED 抢占一批待投递消息</span></span><br><span class="line">    msgs, err := d.store.PendingMessages(ctx, batchSize)</span><br><span class="line">    <span class="keyword">for</span> _, msg := <span class="keyword">range</span> msgs &#123;</span><br><span class="line">        <span class="keyword">if</span> err := d.transport.Publish(ctx, msg.Topic, toEnvelope(msg)); err != <span class="literal">nil</span> &#123;</span><br><span class="line">            <span class="comment">// 指数退避重试，超过上限进死信</span></span><br><span class="line">            <span class="keyword">continue</span></span><br><span class="line">        &#125;</span><br><span class="line">        <span class="comment">// 投递成功才标记 published_at</span></span><br><span class="line">        d.store.MarkPublished(ctx, msg.ID)</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+<p>三个关键细节：</p>
+<ol>
+<li class="lvl-3">
+<p><strong>只有投递成功才写 <code>published_at</code></strong>。如果 Redis 连不上，<code>published_at</code> 保持 NULL，下次轮询还会捞到。</p>
+</li>
+<li class="lvl-3">
+<p><strong><code>FOR UPDATE SKIP LOCKED</code> 让多实例控制面安全并发</strong>。两个投递器同时来捞，一个抢到了，另一个自动跳过。</p>
+</li>
+<li class="lvl-3">
+<p><strong>死信不阻断同批其他消息</strong>。一条格式错误的消息进死信后，批里剩下的继续投递。</p>
+</li>
+</ol>
+<p>这就是为什么 PostgreSQL 和 Redis 必须共存——PostgreSQL 提供事务保证，Redis 提供高性能传输，两者分工明确、互不越界。</p>
+<h2 id="14-个迁移：一步步堆出来的模型">14 个迁移：一步步堆出来的模型</h2>
+<p>NeoFlow 的数据库模型不是设计好一次性建表的，而是 14 个迁移堆出来的。这本身就是架构演进的证据。</p>
+<p>🔧 源码位置：<code>migrations/</code> 目录</p>
+<table>
+<thead>
+<tr>
+<th>迁移</th>
+<th>新增</th>
+<th>对应能力阶段</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0001</td>
+<td><code>workflows</code>, <code>outbox_messages</code>, <code>inbox_messages</code></td>
+<td>v0.1 骨架</td>
+</tr>
+<tr>
+<td>0002</td>
+<td><code>workflow_versions</code>, <code>workflow_nodes</code>, <code>node_dependencies</code></td>
+<td>定义持久化</td>
+</tr>
+<tr>
+<td>0003</td>
+<td><code>worker_instances</code></td>
+<td>运行时注册</td>
+</tr>
+<tr>
+<td>0004</td>
+<td><code>workflow_runs</code>, <code>node_executions</code></td>
+<td>运行实例</td>
+</tr>
+<tr>
+<td>0005</td>
+<td><code>assignments</code>, <code>leases</code>, <code>fencing_counters</code></td>
+<td>执行授权三件套</td>
+</tr>
+<tr>
+<td>0006</td>
+<td>沙箱信任字段</td>
+<td>沙箱准入</td>
+</tr>
+<tr>
+<td>0007</td>
+<td><code>priority</code>, <code>timeout_ms</code>, <code>max_attempts</code></td>
+<td>优先级与超时</td>
+</tr>
+<tr>
+<td>0008</td>
+<td>Outbox 重试/死信字段</td>
+<td>投递可靠性</td>
+</tr>
+<tr>
+<td>0009</td>
+<td><code>control_requests</code></td>
+<td>控制命令跟踪</td>
+</tr>
+<tr>
+<td>0010</td>
+<td><code>execution_checkpoints</code></td>
+<td>检查点引用</td>
+</tr>
+<tr>
+<td>0011</td>
+<td><code>recovery_records</code></td>
+<td>恢复决策</td>
+</tr>
+<tr>
+<td>0012</td>
+<td><code>started_at</code></td>
+<td>执行超时计算</td>
+</tr>
+<tr>
+<td>0013</td>
+<td><code>apply_deadline_at</code></td>
+<td>控制生效截止</td>
+</tr>
+<tr>
+<td>0014</td>
+<td><code>lease_renewals</code></td>
+<td>租约续期幂等</td>
+</tr>
+<tr>
+<td>0015</td>
+<td><code>replay_safety</code></td>
+<td>恢复重放安全</td>
+</tr>
+</tbody>
+</table>
+<p>几个有代表性的约束设计：</p>
+<p><strong>同一 NodeExecution 只能有一个活动授权</strong>：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 迁移 0005</span></span><br><span class="line"><span class="keyword">CREATE</span> <span class="keyword">UNIQUE</span> INDEX assignments_one_active_idx</span><br><span class="line">    <span class="keyword">ON</span> assignments (node_execution_id)</span><br><span class="line">    <span class="keyword">WHERE</span> status <span class="keyword">IN</span> (<span class="string">&#x27;PENDING&#x27;</span>, <span class="string">&#x27;ACCEPTED&#x27;</span>);</span><br></pre></td></tr></table></figure>
+<p>这不是全表唯一，而是<strong>部分唯一索引</strong>——只约束 PENDING 和 ACCEPTED 状态。一个 NodeExecution 可以有历史 Assignment（COMPLETED、REVOKED），但任何时刻只能有一个 PENDING/ACCEPTED。这就是&quot;同一节点被授权两次才是事故&quot;在数据库层面的第一道防线。</p>
+<p><strong>FencingToken 必须数据库原子生成</strong>：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 迁移 0005</span></span><br><span class="line"><span class="keyword">UPDATE</span> fencing_counters</span><br><span class="line"><span class="keyword">SET</span> <span class="keyword">value</span> <span class="operator">=</span> <span class="keyword">value</span> <span class="operator">+</span> <span class="number">1</span></span><br><span class="line"><span class="keyword">WHERE</span> scope_id <span class="operator">=</span> $<span class="number">1</span></span><br><span class="line">RETURNING <span class="keyword">value</span>;</span><br></pre></td></tr></table></figure>
+<p>🔧 源码位置：<code>migrations/0005_assignments.up.sql</code></p>
+<p>不能用本地计数器。进程重启后本地计数器回退，但 <code>fencing_counters</code> 表里的值只会单调递增。Worker 上报结果时必须带这个 Token，NeoFlow 拿它和 Assignment 里存的值比对——不匹配直接拒绝。</p>
+<p><strong>运行超时依赖 started_at</strong>：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 迁移 0012</span></span><br><span class="line"><span class="keyword">ALTER TABLE</span> node_executions <span class="keyword">ADD</span> <span class="keyword">COLUMN</span> started_at TIMESTAMPTZ;</span><br></pre></td></tr></table></figure>
+<p>这是后来补的。v0.1 没有 <code>started_at</code>，超时判断只能靠 heartbeat 间接推算——不准。加上 <code>started_at</code> 后，每次扫描直接 <code>WHERE status = 'RUNNING' AND started_at + timeout_ms &lt; NOW()</code>，精确可靠。</p>
+<p>这些迁移不是一开始就设计好的。v0.1 只做到&quot;能定义 DAG 、能投递、能推进&quot;，v0.2 补上授权和心跳，v0.3 才做到安全重试、沙箱准入、控制收口。每一步都有真实的故障场景在驱动。</p>
+<h2 id="和传统工作流引擎比，NeoFlow-的定位在哪">和传统工作流引擎比，NeoFlow 的定位在哪</h2>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>Airflow / Azkaban</th>
+<th>Temporal / Cadence</th>
+<th>NeoFlow</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>执行与控制</td>
+<td>绑定</td>
+<td>绑定（Worker 挂起等待事件）</td>
+<td><strong>严格分离</strong>：控制面不跑代码</td>
+</tr>
+<tr>
+<td>权威状态</td>
+<td>DB</td>
+<td>DB</td>
+<td><strong>PostgreSQL</strong>（Redis 只传输）</td>
+</tr>
+<tr>
+<td>Worker 形态</td>
+<td>进程内或独立</td>
+<td>独立进程</td>
+<td><strong>任意 Redis Streams 消费者</strong></td>
+</tr>
+<tr>
+<td>重语义</td>
+<td>有</td>
+<td>强（Side Effect）</td>
+<td><strong>弱</strong>：控制面不介入业务</td>
+</tr>
+<tr>
+<td>目标</td>
+<td>ETL 调度</td>
+<td>长运行业务流程</td>
+<td><strong>AI/媒体流水线控制面</strong></td>
+</tr>
+</tbody>
+</table>
+<p>NeoFlow 不做 Temporal 那种&quot;挂起 Worker 等待事件&quot;的魔法。它的 Worker 可以是 Python 进程、Go 二进制、甚至是一个能消费 Redis Streams 的 Docker 容器——只要能按 Shared Contracts 收发消息，就能当 Worker。这种设计换来了极低的接入门槛，但也意味着<strong>复杂逻辑要 Worker 自己实现，NeoFlow 只控制&quot;谁有权跑、什么时候跑&quot;</strong>。</p>
+<h2 id="结语：控制面不执行、状态层不传输">结语：控制面不执行、状态层不传输</h2>
+<p>NeoFlow 的核心设计可以浓缩成两句话：</p>
+<ol>
+<li class="lvl-3">
+<p><strong>控制面不执行</strong>：NeoFlow 是&quot;大脑&quot;，NeoTask 是&quot;手脚&quot;。大脑只决定&quot;下一步动哪个手指&quot;，不自己动手。</p>
+</li>
+<li class="lvl-3">
+<p><strong>状态层不传输</strong>：PostgreSQL 存&quot;发生了什么&quot;，Redis Streams 传&quot;该做什么&quot;。两者各司其职，不交叉。</p>
+</li>
+</ol>
+<p>这两条原则听起来简单，但落实到代码里就是 14 个迁移、3 层 DDD 架构、事务 Outbox、FencingToken 三件套、Inbox 去重——每一层都是为了不让状态和现实分叉。</p>
+<p>下一篇文章我会专门讲 FencingToken + Lease + Outbox 怎么配合守住 exactly-once——这是 NeoFlow 可靠性的核心，也是分布式系统里最容易被低估的问题。</p>
+</article><div class="post-copyright"><div class="post-copyright__author"><span class="post-copyright-meta"><i class="fas fa-circle-user fa-fw"></i>文章作者: </span><span class="post-copyright-info"><a href="https://pengline.cn">余一叶知秋尽</a></span></div><div class="post-copyright__type"><span class="post-copyright-meta"><i class="fas fa-square-arrow-up-right fa-fw"></i>文章链接: </span><span class="post-copyright-info"><a href="https://pengline.cn/2026/11/neoflow-architecture/">https://pengline.cn/2026/11/neoflow-architecture/</a></span></div><div class="post-copyright__notice"><span class="post-copyright-meta"><i class="fas fa-circle-exclamation fa-fw"></i>版权声明: </span><span class="post-copyright-info">本博客所有文章除特别声明外，均采用 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/" target="_blank" rel="external nofollow noopener noreferrer">CC BY-NC-SA 4.0</a> 许可协议。转载请注明来源 <a href="https://pengline.cn" target="_blank">余一叶知秋尽</a>！</span></div></div><div class="tag_share"><div class="post-meta__tag-list"><a class="post-meta__tags" href="/tags/DDD/">DDD</a><a class="post-meta__tags" href="/tags/NeoFlow/">NeoFlow</a><a class="post-meta__tags" href="/tags/FencingToken/">FencingToken</a><a class="post-meta__tags" href="/tags/Outbox/">Outbox</a><a class="post-meta__tags" href="/tags/%E5%B7%A5%E4%BD%9C%E6%B5%81%E5%BC%95%E6%93%8E/">工作流引擎</a><a class="post-meta__tags" href="/tags/%E5%88%86%E5%B8%83%E5%BC%8F%E7%B3%BB%E7%BB%9F/">分布式系统</a><a class="post-meta__tags" href="/tags/DAG%E7%BC%96%E6%8E%92/">DAG编排</a><a class="post-meta__tags" href="/tags/Redis-Streams/">Redis Streams</a></div><div class="post-share"><div class="social-share" data-image="https://tool.pengline.cn/imgs/blog/essay/1704301678924170430167898.webp" data-sites="wechat,weibo,qq,qzone,facebook,twitter"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/butterfly-extsrc/sharejs/dist/css/share.min.css" media="print" onload="this.media='all'"><script src="https://cdn.jsdelivr.net/npm/butterfly-extsrc/sharejs/dist/js/social-share.min.js" defer></script></div></div><nav class="pagination-post" id="pagination"><a class="pagination-related" href="/2026/12/neoflow-reliability/" title="同一节点被授权两次才是事故：NeoFlow 用 FencingToken + Lease + Outbox 守住 exactly-once"><img class="cover" src="https://tool.pengline.cn/imgs/blog/essay/small081407qOyN61757549647.webp" onerror="onerror=null;src='https://tool.pengline.cn/imgs/blog/k3zssqvjw2d.jpg'" alt="cover of previous post" loading='lazy'><div class="info"><div class="info-1"><div class="info-item-1">上一篇</div><div class="info-item-2">同一节点被授权两次才是事故：NeoFlow 用 FencingToken + Lease + Outbox 守住 exactly-once</div></div><div class="info-2"><div class="info-item-1">本文用真实代码路径拆解 NeoFlow 如何用 FencingToken 原子代际、Lease 租约续约、Outbox+Inbox 可靠消息三驾马车配合，以及状态机守门、心跳序号丢弃、部分唯一索引等防御层，守住同一 NodeExecution 只被一个有效 Worker 执行的底线。</div></div></div></a><a class="pagination-related" href="/2026/11/neotask-1-1-checkpoint-cost-failure/" title="NeoTask 1.1：断点续跑、业务失败与成本核算实测"><img class="cover" src="https://tool.pengline.cn/imgs/blog/essay/175196150911175196150968.webp" onerror="onerror=null;src='https://tool.pengline.cn/imgs/blog/k3zssqvjw2d.jpg'" alt="cover of next post" loading='lazy'><div class="info text-right"><div class="info-1"><div class="info-item-1">下一篇</div><div class="info-item-2">NeoTask 1.1：断点续跑、业务失败与成本核算实测</div></div><div class="info-2"><div class="info-item-1">NeoTask 1.1 实测：checkpoint 在自动重试与手动 retry 中恢复，业务失败跳过自动重试，成本按任务聚合；另验证 1.1.1 老库自动补列与 Blackboard 仅内存两条边界。</div></div></div></a></nav><div class="relatedPosts"><div class="headline"><i class="fas fa-thumbs-up fa-fw"></i><span>相关推荐</span></div><div class="relatedPosts-list"><a class="pagination-related" href="/2026/12/neoflow-reliability/" title="同一节点被授权两次才是事故：NeoFlow 用 FencingToken + Lease + Outbox 守住 exactly-once"><img class="cover" src="https://tool.pengline.cn/imgs/blog/essay/small081407qOyN61757549647.webp" alt="cover" loading='lazy'><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2026-12-06</div><div class="info-item-2">同一节点被授权两次才是事故：NeoFlow 用 FencingToken + Lease + Outbox 守住 exactly-once</div></div><div class="info-2"><div class="info-item-1">本文用真实代码路径拆解 NeoFlow 如何用 FencingToken 原子代际、Lease 租约续约、Outbox+Inbox 可靠消息三驾马车配合，以及状态机守门、心跳序号丢弃、部分唯一索引等防御层，守住同一 NodeExecution 只被一个有效 Worker 执行的底线。</div></div></div></a><a class="pagination-related" href="/2025/08/ddd-ecommerce-order/" title="电商订单逻辑复杂如何用领域驱动设计落地微服务拆分"><img class="cover" src="https://tool.pengline.cn/imgs/blog/essay/1704296745781170429674563.webp" alt="cover" loading='lazy'><div class="info text-center"><div class="info-1"><div class="info-item-1"><i class="far fa-calendar-alt fa-fw"></i> 2025-08-27</div><div class="info-item-2">电商订单逻辑复杂如何用领域驱动设计落地微服务拆分</div></div><div class="info-2"><div class="info-item-1">电商订单逻辑复杂,单纯映射数据库表难以保证业务与代码一致。本文以订单模块实践 DDD,详解限界上下文、聚合根与实体、值对象建模、领域事件与仓储模式等战术,并给出在微服务拆分中的落地策略与持久化取舍。</div></div></div></a></div></div><hr class="custom-hr"><div id="post-comment"><div class="comment-head"><div class="comment-headline"><i class="fas fa-comments fa-fw"></i><span> 评论</span></div></div><div class="comment-wrap"><div><div id="giscus-wrap"></div></div></div></div></div><div class="aside-content" id="aside-content"><div class="sticky_layout"><div class="card-widget" id="card-toc"><div class="item-headline"><i class="fas fa-stream"></i><span>目录</span><span class="toc-percentage"></span></div><div class="toc-content is-expand"><ol class="toc"><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BB%8E-%E8%83%BD%E8%B7%91%E4%BB%BB%E5%8A%A1-%E5%88%B0-%E8%83%BD%E6%8E%A7%E5%88%B6%E6%B5%81%E7%A8%8B-%EF%BC%9ANeoTask-%E7%9A%84%E5%A4%A9%E8%8A%B1%E6%9D%BF%E5%9C%A8%E5%93%AA"><span class="toc-number">1.</span> <span class="toc-text">从&quot;能跑任务&quot;到&quot;能控制流程&quot;：NeoTask 的天花板在哪</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E6%A0%B8%E5%BF%83%E6%8A%89%E6%8B%A9%EF%BC%9A%E8%B0%81%E6%98%AF%E6%9D%83%E5%A8%81"><span class="toc-number">2.</span> <span class="toc-text">核心抉择：谁是权威</span></a><ol class="toc-child"><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9C%BA%E6%99%AF%E4%B8%80%EF%BC%9AWorker-%E5%B4%A9%E6%BA%83%E5%90%8E%EF%BC%8CRedis-%E5%91%8A%E8%AF%89%E4%BD%A0-%E4%B8%A4%E4%B8%AA%E7%BB%93%E6%9E%9C%E9%83%BD%E5%AF%B9"><span class="toc-number">2.1.</span> <span class="toc-text">场景一：Worker 崩溃后，Redis 告诉你&quot;两个结果都对&quot;</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9C%BA%E6%99%AF%E4%BA%8C%EF%BC%9A%E6%8E%A7%E5%88%B6%E9%9D%A2%E9%87%8D%E5%90%AF%EF%BC%8CRedis-%E9%87%8C%E7%9A%84%E9%98%9F%E5%88%97%E8%BF%98%E5%9C%A8%E8%B7%91"><span class="toc-number">2.2.</span> <span class="toc-text">场景二：控制面重启，Redis 里的队列还在跑</span></a></li><li class="toc-item toc-level-3"><a class="toc-link" href="#%E5%9C%BA%E6%99%AF%E4%B8%89%EF%BC%9ARedis-flush-%E4%B9%8B%E5%90%8E%EF%BC%8C%E6%95%B4%E6%9D%A1%E9%93%BE%E8%B7%AF%E6%80%8E%E4%B9%88%E5%8A%9E"><span class="toc-number">2.3.</span> <span class="toc-text">场景三：Redis flush 之后，整条链路怎么办</span></a></li></ol></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%88%86%E5%B1%82%E6%9E%B6%E6%9E%84%EF%BC%9Adomain-%E5%B1%82%E4%B8%8D%E8%AE%B8-import-%E4%BB%BB%E4%BD%95-SDK"><span class="toc-number">3.</span> <span class="toc-text">分层架构：domain 层不许 import 任何 SDK</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E4%BA%8B%E5%8A%A1-Outbox%EF%BC%9A%E7%8A%B6%E6%80%81%E5%92%8C%E4%BA%8B%E4%BB%B6%E5%BF%85%E9%A1%BB%E5%90%8C%E7%94%9F%E5%85%B1%E6%AD%BB"><span class="toc-number">4.</span> <span class="toc-text">事务 Outbox：状态和事件必须同生共死</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#14-%E4%B8%AA%E8%BF%81%E7%A7%BB%EF%BC%9A%E4%B8%80%E6%AD%A5%E6%AD%A5%E5%A0%86%E5%87%BA%E6%9D%A5%E7%9A%84%E6%A8%A1%E5%9E%8B"><span class="toc-number">5.</span> <span class="toc-text">14 个迁移：一步步堆出来的模型</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E5%92%8C%E4%BC%A0%E7%BB%9F%E5%B7%A5%E4%BD%9C%E6%B5%81%E5%BC%95%E6%93%8E%E6%AF%94%EF%BC%8CNeoFlow-%E7%9A%84%E5%AE%9A%E4%BD%8D%E5%9C%A8%E5%93%AA"><span class="toc-number">6.</span> <span class="toc-text">和传统工作流引擎比，NeoFlow 的定位在哪</span></a></li><li class="toc-item toc-level-2"><a class="toc-link" href="#%E7%BB%93%E8%AF%AD%EF%BC%9A%E6%8E%A7%E5%88%B6%E9%9D%A2%E4%B8%8D%E6%89%A7%E8%A1%8C%E3%80%81%E7%8A%B6%E6%80%81%E5%B1%82%E4%B8%8D%E4%BC%A0%E8%BE%93"><span class="toc-number">7.</span> <span class="toc-text">结语：控制面不执行、状态层不传输</span></a></li></ol></div></div></div></div></main><footer id="footer"><div class="footer-other"><div class="footer-copyright"><span class="copyright">&copy;&nbsp;2025 - 2026 By 余一叶知秋尽</span><span class="framework-info"><span>框架 </span><a target="_blank" rel="external nofollow noopener noreferrer" href="https://hexo.io">Hexo 8.1.2</a><span class="footer-separator">|</span><span>主题 </span><a target="_blank" rel="noopener" href="https://github.com/jerryc127/hexo-theme-butterfly">Butterfly 5.4.3</a></span></div><div class="footer_custom_text"><p><a style="margin-inline:5px" rel="sponsored nofollow noopener" target="_blank" href="https://github.com/"><img src="/img/badge/Hosted-Github-brightgreen.svg" title="本站项目由Gtihub托管" loading='lazy'></a><a style="margin-inline:5px" rel="external nofollow noopener noreferrer" target="_blank" href="https://hexo.io/"><img src="/img/badge/Frame-Hexo-blue.svg" title="博客框架为Hexo" loading='lazy'></a><a style="margin-inline:5px" rel="external nofollow noopener noreferrer" target="_blank" href="https://butterfly.js.org/"><img src="/img/badge/Theme-Butterfly-6513df.svg" title="主题采用butterfly" loading='lazy'></a><a style="margin-inline:5px" rel="external nofollow noopener noreferrer" target="_blank" href="https://giscus.app/zh-CN/"><img src="/img/badge/Comment-Giscus-2873df.svg" title="评论系统为Giscus" loading='lazy'></a><a style="margin-inline:5px" rel="external nofollow noopener noreferrer" target="_blank" href="http://creativecommons.org/licenses/by-nc-sa/4.0/"><img src="/img/badge/Copyright-BY--NC--SA4.svg" title="本站采用知识共享署名-非商业性使用-相同方式共享4.0国际许可协议进行许可" loading='lazy'></a></p></div><script src="https://unpkg.com/mermaid@11.5.0/dist/mermaid.min.js"></script><script>if (window.mermaid) {
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: '[object Object]',
+    securityLevel: 'loose',
+    flowchart: { useMaxWidth: true, htmlLabels: true }
+  });
+}</script></div></footer></div><div id="rightside"><div id="rightside-config-hide"><button id="readmode" type="button" title="阅读模式"><i class="fas fa-book-open"></i></button><a class="icon-V hidden" onclick="switchNightMode()" title="日间和夜间模式切换"><svg width="25" height="25" viewbox="0 0 1024 1024"><use id="modeicon" xlink:href="#icon-moon"/></svg></a><button id="hide-aside-btn" type="button" title="单栏和双栏切换"><i class="fas fa-arrows-alt-h"></i></button></div><div id="rightside-config-show"><button id="rightside-config" type="button" title="设置"><i class="fas fa-cog fa-spin"></i></button><button class="close" id="mobile-toc-button" type="button" title="目录"><i class="fas fa-list-ul"></i></button><a id="to_comment" href="#post-comment" title="前往评论"><i class="fas fa-comments"></i></a><button id="go-up" type="button" title="回到顶部"><span class="scroll-percent"></span><i class="fas fa-arrow-up"></i></button></div></div><div><script src="/js/utils.js"></script><script src="/js/main.js"></script><script src="https://cdn.jsdelivr.net/npm/@fancyapps/ui/dist/fancybox/fancybox.umd.min.js"></script><div class="js-pjax"><script>(() => {
+  const loadMathjax = () => {
+    if (!window.MathJax) {
+      window.MathJax = {
+        tex: {
+          inlineMath: [['$', '$'], ['\\(', '\\)']],
+          tags: 'ams',
+        },
+        chtml: {
+          scale: 1.1
+        },
+        options: {
+          enableMenu: true,
+          renderActions: {
+            findScript: [10, doc => {
+              for (const node of document.querySelectorAll('script[type^="math/tex"]')) {
+                const display = !!node.type.match(/; *mode=display/)
+                const math = new doc.options.MathItem(node.textContent, doc.inputJax[0], display)
+                const text = document.createTextNode('')
+                node.parentNode.replaceChild(text, node)
+                math.start = {node: text, delim: '', n: 0}
+                math.end = {node: text, delim: '', n: 0}
+                doc.math.push(math)
+              }
+            }, '']
+          }
+        }
+      }
+
+      const script = document.createElement('script')
+      script.src = 'https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js'
+      script.id = 'MathJax-script'
+      script.async = true
+      document.head.appendChild(script)
+    } else {
+      MathJax.startup.document.state(0)
+      MathJax.texReset()
+      MathJax.typesetPromise()
+    }
+  }
+
+  btf.addGlobalFn('encrypt', loadMathjax, 'mathjax')
+  window.pjax ? loadMathjax() : window.addEventListener('load', loadMathjax)
+})()</script><script>(() => {
+  const runMermaid = ele => {
+    window.loadMermaid = true
+    const theme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'default'
+
+    ele.forEach((item, index) => {
+      const mermaidSrc = item.firstElementChild
+      const mermaidThemeConfig = `%%{init:{ 'theme':'${theme}'}}%%\n`
+      const mermaidID = `mermaid-${index}`
+      const mermaidDefinition = mermaidThemeConfig + mermaidSrc.textContent
+
+      const renderFn = mermaid.render(mermaidID, mermaidDefinition)
+      const renderMermaid = svg => {
+        mermaidSrc.insertAdjacentHTML('afterend', svg)
+      }
+
+      // mermaid v9 and v10 compatibility
+      typeof renderFn === 'string' ? renderMermaid(renderFn) : renderFn.then(({ svg }) => renderMermaid(svg))
+    })
+  }
+
+  const codeToMermaid = () => {
+    const codeMermaidEle = document.querySelectorAll('pre > code.mermaid')
+    if (codeMermaidEle.length === 0) return
+
+    codeMermaidEle.forEach(ele => {
+      const preEle = document.createElement('pre')
+      preEle.className = 'mermaid-src'
+      preEle.hidden = true
+      preEle.textContent = ele.textContent
+      const newEle = document.createElement('div')
+      newEle.className = 'mermaid-wrap'
+      newEle.appendChild(preEle)
+      ele.parentNode.replaceWith(newEle)
+    })
+  }
+
+  const loadMermaid = () => {
+    if (true) codeToMermaid()
+    const $mermaid = document.querySelectorAll('#article-container .mermaid-wrap')
+    if ($mermaid.length === 0) return
+
+    const runMermaidFn = () => runMermaid($mermaid)
+    btf.addGlobalFn('themeChange', runMermaidFn, 'mermaid')
+    window.loadMermaid ? runMermaidFn() : btf.getScript('https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js').then(runMermaidFn)
+  }
+
+  btf.addGlobalFn('encrypt', loadMermaid, 'mermaid')
+  window.pjax ? loadMermaid() : document.addEventListener('DOMContentLoaded', loadMermaid)
+})()</script><script>(() => {
+  const isShuoshuo = GLOBAL_CONFIG_SITE.pageType === 'shuoshuo'
+  const option = null
+
+  const getGiscusTheme = theme => theme === 'dark' ? 'dark' : 'light'
+
+  const createScriptElement = config => {
+    const ele = document.createElement('script')
+    Object.entries(config).forEach(([key, value]) => {
+      ele.setAttribute(key, value)
+    })
+    return ele
+  }
+
+  const loadGiscus = (el = document, key) => {
+    const mappingConfig = isShuoshuo
+      ? { 'data-mapping': 'specific', 'data-term': key }
+      : { 'data-mapping': (option && option['data-mapping']) || 'pathname' }
+
+    const giscusConfig = {
+      src: 'https://giscus.app/client.js',
+      'data-repo': 'pengline/pengline.github.io',
+      'data-repo-id': 'R_kgDOPqG50w',
+      'data-category-id': 'DIC_kwDOPqG5084Cu_K9',
+      'data-theme': getGiscusTheme(document.documentElement.getAttribute('data-theme')),
+      'data-reactions-enabled': '1',
+      crossorigin: 'anonymous',
+      'data-lang': 'zh-CN',
+      'data-input-position': 'top',
+      async: true,
+      ...option,
+      ...mappingConfig
+    }
+
+    const scriptElement = createScriptElement(giscusConfig)
+
+    el.querySelector('#giscus-wrap').appendChild(scriptElement)
+
+    if (isShuoshuo) {
+      window.shuoshuoComment.destroyGiscus = () => {
+        if (el.children.length) {
+          el.innerHTML = ''
+          el.classList.add('no-comment')
+        }
+      }
+    }
+  }
+
+  const changeGiscusTheme = theme => {
+    const iframe = document.querySelector('#giscus-wrap iframe')
+    if (iframe) {
+      const message = {
+        giscus: {
+          setConfig: {
+            theme: getGiscusTheme(theme),
+            lang: 'zh-CN'
+          }
+        }
+      }
+      iframe.contentWindow.postMessage(message, 'https://giscus.app')
+    }
+  }
+
+  btf.addGlobalFn('themeChange', changeGiscusTheme, 'giscus')
+
+  if (isShuoshuo) {
+    'Giscus' === 'Giscus'
+      ? window.shuoshuoComment = { loadComment: loadGiscus }
+      : window.loadOtherComment = loadGiscus
+    return
+  }
+
+  if ('Giscus' === 'Giscus' || !true) {
+    if (true) btf.loadComment(document.getElementById('giscus-wrap'), loadGiscus)
+    else loadGiscus()
+  } else {
+    window.loadOtherComment = loadGiscus
+  }
+})()</script></div><script src="/js/custom/sun_moon.js?v=20260929" defer></script><script src="/js/custom/auto_dark.js?v=20260929" defer></script><script src="/js/custom/mermaid_zoom.js?v=20260929" defer></script><script id="canvas_nest" defer="defer" color="0,0,255" opacity="0.7" zindex="-1" count="99" mobile="true" src="https://cdn.jsdelivr.net/npm/butterfly-extsrc/dist/canvas-nest.min.js"></script><script async data-pjax src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script><div id="local-search"><div class="search-dialog"><nav class="search-nav"><span class="search-dialog-title">搜索</span><span id="loading-status"></span><button class="search-close-button"><i class="fas fa-times"></i></button></nav><div class="text-center" id="loading-database"><i class="fas fa-spinner fa-pulse"></i><span>  数据加载中</span></div><div class="search-wrap"><div id="local-search-input"><div class="local-search-box"><input class="local-search-box--input" placeholder="搜索文章" type="text"></div></div><hr><div id="local-search-results"></div><div id="local-search-stats-wrap"></div></div></div><div id="search-mask"></div><script src="/js/search/local-search.js"></script></div></div></body></html>
